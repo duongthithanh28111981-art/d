@@ -1,25 +1,109 @@
-name: Build .so
+name: Build All .so
 
 on:
-  workflow_dispatch:   # Cho phép nhấn nút trong giao diện Actions để chạy thủ công
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.c'
+      - '**.cpp'
+      - '.github/workflows/build-all-so.yml'
 
 jobs:
-  build:
+  discover:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install gcc
-        run: sudo apt-get update && sudo apt-get install -y gcc
-
-      - name: Build shared object
+      - uses: actions/checkout@v4
+      - id: find
+        name: Find all C/C++ sources
         run: |
-          gcc -fPIC -c payload.c -o payload.o
-          gcc -shared -o libpayload.so payload.o
+          set -e
+          files=$(find . -type f \( -name '*.c' -o -name '*.cpp' \) \
+                  -not -path './.git/*' | sed 's|^\./||')
+          echo "found:"
+          echo "$files"
+          if [ -z "$files" ]; then
+            echo 'matrix={"include":[]}' >> $GITHUB_OUTPUT
+          else
+            json=$(printf '%s\n' "$files" | jq -R . | jq -s '{include: [ .[] | {src: .} ]}')
+            echo "matrix=$json" >> $GITHUB_OUTPUT
+          fi
 
-      - name: Upload artifact
+  build:
+    needs: discover
+    if: ${{ needs.discover.outputs.matrix != '{"include":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++
+
+      - name: Compile ${{ matrix.src }}
+        run: |
+          set -e
+          src="${{ matrix.src }}"
+          base=$(basename "$src")
+          name="${base%.*}"
+          out="lib${name}.so"
+
+          case "$src" in
+            *.c)
+              gcc -O2 -fPIC -shared -o "$out" "$src" -ldl
+              ;;
+            *.cpp)
+              g++ -O2 -fPIC -shared -o "$out" "$src" -ldl
+              ;;
+            *)
+              echo "skip $src"; exit 0
+              ;;
+          esac
+
+          mkdir -p artifacts
+          mv "$out" artifacts/
+          echo "built $out from $src"
+
+      - name: Upload ${{ matrix.src }}
         uses: actions/upload-artifact@v4
         with:
-          name: libpayload-so
-          path: libpayload.so
+          name: so-${{ strategy.job-index }}
+          path: artifacts/*.so
+          if-no-files-found: error
+
+  bundle:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-so
+          merge-multiple: true
+
+      - name: Bundle base64 manifest
+        run: |
+          set -e
+          mkdir -p bundle
+          mv all-so/*.so bundle/ 2>/dev/null || true
+          : > bundle/MANIFEST.txt
+          for f in bundle/*.so; do
+            [ -f "$f" ] || continue
+            b64=$(base64 -w0 "$f")
+            echo "===== $(basename "$f") =====" >> bundle/MANIFEST.txt
+            echo "$b64" >> bundle/MANIFEST.txt
+            echo >> bundle/MANIFEST.txt
+          done
+          ls -la bundle
+
+      - name: Upload full bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-so-bundle
+          path: bundle/
+          if-no-files-found: error
