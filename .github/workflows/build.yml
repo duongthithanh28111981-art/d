@@ -1,0 +1,25 @@
+name: Build .so
+
+on:
+  workflow_dispatch:   # Cho phép nhấn nút trong giao diện Actions để chạy thủ công
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install gcc
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Build shared object
+        run: |
+          gcc -fPIC -c payload.c -o payload.o
+          gcc -shared -o libpayload.so payload.o
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpayload-so
+          path: libpayload.so
